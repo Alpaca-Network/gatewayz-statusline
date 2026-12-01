@@ -13,7 +13,13 @@ JSON on stdin (session_id, transcript_path, model, ...). This script:
       ANTHROPIC_CUSTOM_HEADERS): GET /v1/usage?tag=<tag>;
     - otherwise an estimate: credits at session start minus credits now
       (shown with "~", since other sessions on the same key also spend);
-* shows credits left from GET /user/balance.
+* shows credits left from GET /user/balance, and the key's dollar cap
+  (spent / limit this period) when the key has one.
+
+Outside a Gatewayz session (plain `claude` on a claude.ai plan) it shows the
+plan's usage limits instead, from the `rate_limits` Claude Code passes in:
+
+    Claude · Opus 5.5 · ↑1.2M ↓40k tok · 5h 34% (resets 15:10) · week 12%
 
 Claude Code's own `cost.total_cost_usd` uses Anthropic list prices, which are
 wrong for every non-Claude model on Gatewayz, so it is never shown.
@@ -34,6 +40,7 @@ import sys
 import tempfile
 import time
 import urllib.parse
+from datetime import datetime
 import urllib.request
 
 CACHE_SECONDS = int(os.environ.get("GATEWAYZ_STATUSLINE_CACHE_SECONDS", "30"))
@@ -189,8 +196,87 @@ def tagged_spend(key: str, tag: str) -> float | None:
     return cached("usage-" + hashlib.sha256(tag.encode()).hexdigest()[:12], key, fetch)
 
 
+def balance(key: str) -> dict | None:
+    """GET /user/balance, cached. Only the fields the line uses are kept."""
+    def fetch():
+        body = get("/user/balance", key)
+        keep = ("credits", "key_spend_limit_usd", "key_spend_limit_period", "key_spend_used_usd")
+        return {k: body.get(k) for k in keep}
+    value = cached("balance2", key, fetch)
+    return value if isinstance(value, dict) else None
+
+
 def credits_left(key: str) -> float | None:
-    return cached("balance", key, lambda: float(get("/user/balance", key)["credits"]))
+    info = balance(key)
+    try:
+        return float(info["credits"]) if info and info.get("credits") is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+PERIOD_SHORT = {"daily": "day", "weekly": "wk", "monthly": "mo", "total": "total"}
+
+
+def key_cap(key: str) -> str | None:
+    """'cap $3.20/$20.00 mo' when the key has a dollar cap, else None."""
+    info = balance(key)
+    if not info or info.get("key_spend_limit_usd") is None:
+        return None
+    try:
+        limit = float(info["key_spend_limit_usd"])
+        used = float(info.get("key_spend_used_usd") or 0)
+    except (TypeError, ValueError):
+        return None
+    period = PERIOD_SHORT.get(str(info.get("key_spend_limit_period") or ""), "")
+    flag = "⛔ " if used >= limit else ""
+    return f"{flag}cap {money(used)}/{money(limit)}" + (f" {period}" if period else "")
+
+
+# --- Claude plan limits (plain `claude` sessions) ---------------------------
+
+def _window(rl: dict, name: str) -> dict | None:
+    w = rl.get(name)
+    if not isinstance(w, dict) or not isinstance(w.get("used_percentage"), (int, float)):
+        return None
+    resets = w.get("resets_at")
+    if isinstance(resets, (int, float)) and resets < time.time():
+        return None  # the window already reset; the number is stale
+    return w
+
+
+def _clock(epoch) -> str:
+    try:
+        when = datetime.fromtimestamp(float(epoch))
+    except (TypeError, ValueError, OSError, OverflowError):
+        return ""
+    if when.date() == datetime.now().date():
+        return when.strftime("%H:%M")
+    return when.strftime("%a %H:%M")
+
+
+def plan_limits(session: dict) -> list[str]:
+    """Claude plan usage from Claude Code's rate_limits (absent before the first reply)."""
+    rl = session.get("rate_limits")
+    if not isinstance(rl, dict):
+        return []
+    parts = []
+    five = _window(rl, "five_hour")
+    if five:
+        text = f"5h {five['used_percentage']:.0f}%"
+        clock = _clock(five.get("resets_at"))
+        parts.append(f"{text} (resets {clock})" if clock else text)
+    week = _window(rl, "seven_day")
+    if week:
+        parts.append(f"week {week['used_percentage']:.0f}%")
+    spend = _window(rl, "spend_limit")
+    if spend:
+        used, limit = spend.get("used_usd"), spend.get("limit_usd")
+        if isinstance(used, (int, float)) and isinstance(limit, (int, float)):
+            period = PERIOD_SHORT.get(str(spend.get("period") or ""), "")
+            parts.append(f"spend {money(used)}/{money(limit)}" + (f" {period}" if period else ""))
+        else:
+            parts.append(f"spend {spend['used_percentage']:.0f}%")
+    return parts
 
 
 def estimated_spend(session_id: str, key: str, credits: float | None) -> float | None:
@@ -219,7 +305,8 @@ def model_name(session: dict) -> str:
 
 
 def build_line(session: dict) -> str:
-    parts = ["Gatewayz"]
+    key = api_key()
+    parts = ["Gatewayz" if key else "Claude"]
     name = model_name(session)
     if name:
         parts.append(name)
@@ -237,7 +324,10 @@ def build_line(session: dict) -> str:
             sent = tokens["input"] + tokens["cache_read"] + tokens["cache_write"]
             parts.append(f"↑{human(sent)} ↓{human(tokens['output'])} tok")
 
-    key = api_key()
+    if not key:
+        parts.extend(plan_limits(session))
+        return " · ".join(parts)
+
     if key:
         credits = credits_left(key)
         tag = session_tag()
@@ -250,6 +340,9 @@ def build_line(session: dict) -> str:
                 parts.append(f"~{money(estimate)} this session")
         if credits is not None:
             parts.append(f"{money(credits)} left")
+        cap = key_cap(key)
+        if cap:
+            parts.append(cap)
 
     return " · ".join(parts)
 
