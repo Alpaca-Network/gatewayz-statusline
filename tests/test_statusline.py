@@ -25,6 +25,7 @@ KEY = "gw_test_not_a_real_key"
 
 class FakeAPI(BaseHTTPRequestHandler):
     credits = 12.30
+    cap: dict = {}
     usage_rows: list = []
     calls: list = []
 
@@ -34,7 +35,7 @@ class FakeAPI(BaseHTTPRequestHandler):
             return self._send(401, {"detail": "Invalid API key"})
         url = urlparse(self.path)
         if url.path == "/user/balance":
-            return self._send(200, {"credits": FakeAPI.credits, "status": "active"})
+            return self._send(200, {"credits": FakeAPI.credits, "status": "active", **FakeAPI.cap})
         if url.path == "/v1/usage":
             tag = parse_qs(url.query).get("tag", [None])[0]
             rows = [r for r in FakeAPI.usage_rows if r["tag"] == tag]
@@ -68,7 +69,7 @@ class StatuslineTest(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self.transcript = os.path.join(self.tmp, "t.jsonl")
         shutil.copy(os.path.join(FIXTURES, "transcript.jsonl"), self.transcript)
-        FakeAPI.credits, FakeAPI.usage_rows, FakeAPI.calls = 12.30, [], []
+        FakeAPI.credits, FakeAPI.usage_rows, FakeAPI.calls, FakeAPI.cap = 12.30, [], [], {}
 
     def tearDown(self):
         shutil.rmtree(self.tmp)
@@ -148,11 +149,61 @@ class StatuslineTest(unittest.TestCase):
                 with open(os.path.join(folder, name), errors="ignore") as f:
                     self.assertNotIn(KEY, f.read(), name)
 
+    # --- key dollar cap -----------------------------------------------------
+
+    def test_key_cap_shown(self):
+        FakeAPI.cap = {"key_spend_limit_usd": 20, "key_spend_limit_period": "monthly",
+                       "key_spend_used_usd": 3.2}
+        self.assertIn("cap $3.20/$20.00 mo", self.run_line())
+
+    def test_key_cap_reached_is_flagged(self):
+        FakeAPI.cap = {"key_spend_limit_usd": 5, "key_spend_limit_period": "daily",
+                       "key_spend_used_usd": 5.01}
+        self.assertIn("⛔ cap $5.01/$5.00 day", self.run_line())
+
+    def test_no_cap_no_cap_text(self):
+        self.assertNotIn("cap", self.run_line())
+
+    # --- plain `claude` on a claude.ai plan -----------------------------------
+
+    def plain(self, session):
+        env = {"ANTHROPIC_AUTH_TOKEN": "", "ANTHROPIC_BASE_URL": ""}
+        return self.run_line(env, session=session)
+
+    def test_plain_claude_shows_plan_limits(self):
+        future = int(__import__("time").time()) + 3600
+        session = {"session_id": "s1", "transcript_path": self.transcript,
+                   "model": {"display_name": "Opus 5.5"},
+                   "rate_limits": {"five_hour": {"used_percentage": 34.4, "resets_at": future},
+                                   "seven_day": {"used_percentage": 12, "resets_at": future + 86400}}}
+        line = self.plain(session)
+        self.assertTrue(line.startswith("Claude · Opus 5.5 · ↑"), line)
+        self.assertIn("5h 34% (resets ", line)
+        self.assertIn("week 12%", line)
+        self.assertNotIn("Gatewayz", line)
+        self.assertEqual(FakeAPI.calls, [])  # no Gatewayz calls without a key
+
+    def test_plain_claude_drops_reset_windows(self):
+        past = int(__import__("time").time()) - 10
+        session = {"model": {"display_name": "Opus 5.5"},
+                   "rate_limits": {"five_hour": {"used_percentage": 99, "resets_at": past}}}
+        self.assertEqual(self.plain(session), "Claude · Opus 5.5")
+
+    def test_plain_claude_before_first_reply(self):
+        self.assertEqual(self.plain({"model": {"display_name": "Opus 5.5"}}), "Claude · Opus 5.5")
+
+    def test_plain_claude_spend_limit_window(self):
+        future = int(__import__("time").time()) + 3600
+        session = {"model": {"display_name": "Opus 5.5"},
+                   "rate_limits": {"spend_limit": {"used_percentage": 40, "resets_at": future,
+                                                   "used_usd": 8, "limit_usd": 20, "period": "monthly"}}}
+        self.assertEqual(self.plain(session), "Claude · Opus 5.5 · spend $8.00/$20.00 mo")
+
     def test_garbage_stdin(self):
         out = subprocess.run([sys.executable, SCRIPT], input="not json", capture_output=True, text=True,
                              env={"PATH": os.environ.get("PATH", ""), "HOME": self.tmp,
                                   "GATEWAYZ_STATUSLINE_DIR": os.path.join(self.tmp, "state")})
-        self.assertEqual(out.stdout.strip(), "Gatewayz")
+        self.assertEqual(out.stdout.strip(), "Claude")
 
     def test_path_traversal_session_id_ignored(self):
         session = {"session_id": "../../evil", "transcript_path": self.transcript, "model": "m"}

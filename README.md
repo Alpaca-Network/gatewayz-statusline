@@ -11,6 +11,15 @@ Gatewayz · moonshot/kimi-k2.6 · ↑182k ↓9.4k tok · $0.43 this session · $
   - **Exact** when the session sends an `x-gatewayz-tag` header. The script reads it from `GET /v1/usage?tag=…`.
   - **Approximate (`~`)** otherwise: your credits at session start minus your credits now. Other sessions using the same key are included in that number.
 - **Left:** your credit balance, from `GET /user/balance`.
+- **Cap:** when the key has a dollar spending cap, what it has spent this period and the limit, e.g. `cap $3.20/$20.00 mo` (`⛔` once it's reached).
+
+**Outside Gatewayz** (plain `claude` on a claude.ai Pro/Max plan, no Gatewayz key in the environment) the line shows your plan's usage limits instead, from the `rate_limits` Claude Code passes to status lines:
+
+```
+Claude · Opus 5.5 · ↑1.2M ↓40k tok · 5h 34% (resets 15:10) · week 12%
+```
+
+They appear after the session's first reply. So one status line works for both kinds of session.
 
 Claude Code's own cost display uses Anthropic list prices. Those are wrong for every non-Claude model on Gatewayz, so this script never shows that number.
 

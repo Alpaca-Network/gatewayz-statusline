@@ -1,6 +1,6 @@
 {
   "name": "gatewayz-statusline",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Live tokens and real Gatewayz spend per session in the Claude Code status line",
   "author": { "name": "Alpaca Network" },
   "homepage": "https://github.com/Alpaca-Network/gatewayz-statusline",
